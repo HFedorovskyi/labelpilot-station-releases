@@ -8,11 +8,12 @@
 #              ready, the version higher than the latest release
 #     test     Windows: contract tests, Rust tests of the Tauri and the Slint build and the signer
 #     build    Windows: installer, Slint program, maintenance helper and .lpupdate package, all
-#              UNSIGNED (no key in this job); the installer must carry the package's programs
+#              UNSIGNED (no key in this job); the installer must carry the package's programs;
+#              program-hashes.json, the SHA-256 of both programs
 #     release  waits for approval; Windows: signs installer and package with the updater key
 #              (native/release-signer), checks both as a station does, writes the manifests,
 #              installs the package over the previous release with that release's own helper
-#              (update trial), publishes release v<version>: a draft until all seven files are in
+#              (update trial), publishes release v<version>: a draft until all eight files are in
 #
 # The source is private (labelpilot-station-src, and labelpilot-protocol that cargo fetches with
 # git) and read with RELEASE_PAT; git holds the token only while cargo fetches crates, never while
@@ -206,6 +207,17 @@ jobs:
           ./scripts/release/check-installer-binaries.ps1 -Installer $installer `
             -Slint "$release/labelpilot-slint.exe" -Maintenance "$release/labelpilot-maintenance.exe"
           Copy-Item -LiteralPath $installer -Destination $stage
+          # The vendor's sales service reads this file from the release (licence-alerts, hourly)
+          # and compares it with the program hash each station reports through its server: a
+          # station running a program that no release of its version contains raises an alert.
+          # The same two files went into the package and, as checked above, the installer.
+          $files = [ordered]@{}
+          foreach ($name in @('labelpilot-slint.exe', 'labelpilot-maintenance.exe')) {
+            $files[$name] = (Get-FileHash -LiteralPath "$release/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$name $env:VERSION SHA-256: ``$($files[$name])``" >> $env:GITHUB_STEP_SUMMARY
+          }
+          [ordered]@{ kind = 'labelpilot-program-hashes-v1'; product = 'station'; version = $env:VERSION; files = $files } |
+            ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $stage 'program-hashes.json') -Encoding utf8NoBOM
           Get-ChildItem $stage -Recurse -File | Format-Table FullName, Length | Out-String | Write-Host
       - uses: actions/upload-artifact@v4
         with:
@@ -310,9 +322,9 @@ jobs:
           $files = @(
             "LabelPilot_$($env:VERSION)_x64-setup.exe", "LabelPilot_$($env:VERSION)_x64-setup.exe.sig",
             "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate", "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate.sig",
-            'latest.json', 'native-latest.json', 'SHA256SUMS.txt'
+            'latest.json', 'native-latest.json', 'SHA256SUMS.txt', 'program-hashes.json'
           ) | ForEach-Object { Join-Path $publish $_ }
-          # A draft first: stations see the release only once all seven files are in it.
+          # A draft first: stations see the release only once all eight files are in it.
           gh release create $tag --repo $env:GITHUB_REPOSITORY --draft --target main --title "LabelPilot $env:VERSION" `
             --notes-file "src/release-notes/$env:VERSION.md" @files
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
