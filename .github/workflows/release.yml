@@ -1,0 +1,272 @@
+# Release of the LabelPilot station client: test, build, sign, publish here.
+#
+# Runs in this public repository because only here GitHub lets a run wait for the owner's
+# approval ("release" environment, required reviewer) before it gets the signing key, and
+# because stations look for updates here (releases/latest/download/latest.json and
+# native-latest.json).
+#
+#   Actions > Release LabelPilot Station > Run workflow (version, ref)
+#     source   Linux: one commit of labelpilot-station-src for every job; versions, release
+#              notes, the tag is new and higher than the latest release
+#     test     Windows: contract tests (npm run test:migration), Rust tests (Tauri, Slint, signer)
+#     build    Windows: installer and native update package, UNSIGNED (no key in this job)
+#     release  waits for approval; Linux: signs both with the updater key, checks the signatures
+#              as stations do, writes latest.json, native-latest.json, SHA256SUMS.txt and
+#              publishes release v<version> (a draft until every file is uploaded)
+#
+# The source is private (labelpilot-station-src, and labelpilot-protocol fetched by cargo) and
+# read with RELEASE_PAT; git holds that token only while cargo fetches, never while npm or build
+# scripts run. The updater key (TAURI_SIGNING_PRIVATE_KEY and its password) is a secret of the
+# "release" environment only: no job sees it before the approval, and the jobs that run
+# third-party build code never see it. One-time setup: docs/RELEASE.md in labelpilot-station-src.
+name: Release LabelPilot Station
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (package.json, tauri.conf.json, Cargo.toml), e.g. 2.16.0"
+        required: true
+      station_ref:
+        description: "labelpilot-station-src branch, tag or commit"
+        default: "master"
+        required: true
+      publish:
+        description: "Publish release v<version> here after signing (off: signed files as a run artifact only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  source:
+    name: Source and version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Version format
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like 2.16.0"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/labelpilot-station-src
+          ref: ${{ inputs.station_ref }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws
+          persist-credentials: false
+      - name: Versions and release notes
+        id: source
+        working-directory: ws
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$(jq -r .version package.json)" = "$VERSION" ] || fail "package.json is not $VERSION: bump it first"
+          [ "$(jq -r .version src-tauri/tauri.conf.json)" = "$VERSION" ] || fail "src-tauri/tauri.conf.json is not $VERSION: bump it first"
+          grep -qx "version = \"$VERSION\"" src-tauri/Cargo.toml || fail "src-tauri/Cargo.toml is not $VERSION: bump it first"
+          notes="release-notes/$VERSION.md"
+          [ -f "$notes" ] || fail "$notes is missing (see release-notes/README.md)"
+          head -n 1 "$notes" | grep -q '^# [^ ]' || fail "$notes must start with '# <one-line summary>'"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "labelpilot-station-src $(git rev-parse HEAD)"
+      # Stations only see the release marked latest: a new one must be higher than it.
+      - name: The version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::release v$VERSION already exists here (a draft of a failed run counts: delete it); a new version needs a new number"
+            exit 1
+          fi
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2> /dev/null || true)
+          latest=${latest#v}
+          if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "$latest" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+            echo "::error::$VERSION is not higher than the latest release $latest"
+            exit 1
+          fi
+          echo "latest release: ${latest:-none}, new: $VERSION"
+
+  test:
+    name: Tests
+    needs: source
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/labelpilot-station-src
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: npm packages
+        working-directory: ws
+        run: npm ci
+      # labelpilot-protocol is a private git dependency. git knows the token for this step only.
+      - name: Fetch crates
+        shell: pwsh
+        working-directory: ws
+        env:
+          RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          git config --global url."https://x-access-token:$env:RELEASE_PAT@github.com/".insteadOf "https://github.com/"
+          try {
+            cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed" }
+            cargo fetch --locked --manifest-path native/release-signer/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed" }
+          } finally {
+            git config --global --remove-section "url.https://x-access-token:$env:RELEASE_PAT@github.com/"
+          }
+      - name: Contract tests
+        working-directory: ws
+        run: npm run test:migration
+      - name: Rust tests
+        shell: pwsh
+        working-directory: ws
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "Tauri tests failed" }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features slint-ui
+          if ($LASTEXITCODE -ne 0) { throw "Slint tests failed" }
+          cargo test --locked --manifest-path native/release-signer/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "release signer tests failed" }
+
+  build:
+    name: Build (unsigned)
+    needs: source
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/labelpilot-station-src
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: npm packages
+        working-directory: ws
+        run: npm ci
+      - name: Fetch crates
+        shell: pwsh
+        working-directory: ws
+        env:
+          RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          git config --global url."https://x-access-token:$env:RELEASE_PAT@github.com/".insteadOf "https://github.com/"
+          try {
+            cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed" }
+          } finally {
+            git config --global --remove-section "url.https://x-access-token:$env:RELEASE_PAT@github.com/"
+          }
+      - name: Build the stage
+        shell: pwsh
+        working-directory: ws
+        run: |
+          pwsh -NoProfile -File scripts/build-release-stage.ps1 -Version $env:VERSION -OutDir "$env:RUNNER_TEMP\stage"
+          if ($LASTEXITCODE -ne 0) { throw "build-release-stage.ps1 failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage
+          path: ${{ runner.temp }}/stage
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: Sign and publish
+    needs: [source, test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    env:
+      SIGNER: ${{ github.workspace }}/ws/native/release-signer/target/release/labelpilot-release-signer
+    steps:
+      # Exactly the commit that was tested and built; nothing of it is built here except the
+      # signer, so no third-party build code runs next to the key.
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/labelpilot-station-src
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: ws
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage
+          path: ${{ runner.temp }}/stage
+      # Built before the key is at hand: its build scripts never run next to it.
+      - name: Build the signer
+        run: cargo build --release --locked --manifest-path ws/native/release-signer/Cargo.toml
+      - name: Sign
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::the release environment has no TAURI_SIGNING_PRIVATE_KEY (content of the updater .key file)"
+            exit 1
+          fi
+          "$SIGNER" sign --public-key "$(jq -r .plugins.updater.pubkey ws/src-tauri/tauri.conf.json)" \
+            "$RUNNER_TEMP/stage/LabelPilot_${VERSION}_x64-setup.exe" "$RUNNER_TEMP/stage/LabelPilot_${VERSION}_windows_x86_64.lpupdate"
+      - name: Check signatures, write manifests
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File ws/scripts/write-release-manifests.ps1 -Stage "$env:RUNNER_TEMP/stage" -Version $env:VERSION `
+            -ReleaseBaseUrl "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION" -Signer $env:SIGNER
+          if ($LASTEXITCODE -ne 0) { throw "write-release-manifests.ps1 failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: labelpilot-station-${{ inputs.version }}
+          path: ${{ runner.temp }}/stage
+          retention-days: 7
+          if-no-files-found: error
+      # A draft first: stations see the release only once all seven files are in it.
+      - name: Publish release v${{ inputs.version }}
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::release $tag already exists: a new version needs a new number"
+            exit 1
+          fi
+          tail -n +2 "ws/release-notes/$VERSION.md" > "$RUNNER_TEMP/notes.md"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target main \
+            --title "LabelPilot $VERSION" --notes-file "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP"/stage/*
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+      - name: Stations see v${{ inputs.version }}
+        if: inputs.publish
+        run: |
+          for url in latest.json native-latest.json; do
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              got=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$url" | jq -r .version || true)
+              [ "$got" = "$VERSION" ] && break
+              sleep 6
+            done
+            [ "$got" = "$VERSION" ] || { echo "::error::releases/latest/download/$url gives version '$got', not $VERSION"; exit 1; }
+            echo "$url: $got"
+          done
