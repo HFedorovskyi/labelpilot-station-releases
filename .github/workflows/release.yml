@@ -6,7 +6,8 @@
 #   Actions > Release LabelPilot Station > Run workflow (version, branch)
 #     test     Windows: contract tests, Rust tests of the Tauri and the Slint build
 #     build    Windows: installer, Slint program, maintenance helper and .lpupdate package, all
-#              UNSIGNED (no key in this job); the installer must carry the package's programs
+#              UNSIGNED (no key in this job); the installer must carry the package's programs;
+#              program-hashes.json, the SHA-256 of both programs
 #     release  waits for approval; Windows: signs installer and package with the updater key,
 #              checks both against the key built into the station, writes the manifests,
 #              installs the package over the previous release with that release's own helper
@@ -160,6 +161,17 @@ jobs:
             -Slint "$release/labelpilot-slint.exe" -Maintenance "$release/labelpilot-maintenance.exe"
           Copy-Item -LiteralPath $installer -Destination $stage
           Copy-Item -LiteralPath "$release/examples/verify_update_signature.exe" -Destination (Join-Path $stage 'tools')
+          # The vendor's sales service reads this file from the release (licence-alerts, hourly)
+          # and compares it with the program hash each station reports through its server: a
+          # station running a program that no release of its version contains raises an alert.
+          # The same two files went into the package and, as checked above, the installer.
+          $files = [ordered]@{}
+          foreach ($name in @('labelpilot-slint.exe', 'labelpilot-maintenance.exe')) {
+            $files[$name] = (Get-FileHash -LiteralPath "$release/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$name $env:VERSION SHA-256: ``$($files[$name])``" >> $env:GITHUB_STEP_SUMMARY
+          }
+          [ordered]@{ kind = 'labelpilot-program-hashes-v1'; product = 'station'; version = $env:VERSION; files = $files } |
+            ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $stage 'program-hashes.json') -Encoding utf8NoBOM
           Get-ChildItem $stage -Recurse -File | Format-Table FullName, Length | Out-String | Write-Host
       - uses: actions/upload-artifact@v4
         with:
@@ -276,7 +288,7 @@ jobs:
           $files = @(
             "LabelPilot_$($env:VERSION)_x64-setup.exe", "LabelPilot_$($env:VERSION)_x64-setup.exe.sig",
             "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate", "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate.sig",
-            'latest.json', 'native-latest.json', 'SHA256SUMS.txt'
+            'latest.json', 'native-latest.json', 'SHA256SUMS.txt', 'program-hashes.json'
           ) | ForEach-Object { Join-Path $publish $_ }
           gh release create $tag --repo $env:GITHUB_REPOSITORY --target main --title "LabelPilot $env:VERSION" `
             --notes-file "src/release-notes/$env:VERSION.md" @files
