@@ -4,19 +4,22 @@
 # approval ("release" environment, required reviewer) before it gets the signing key.
 #
 #   Actions > Release LabelPilot Station > Run workflow (version, branch)
-#     test     Windows: contract tests, Rust tests of the Tauri and the Slint build
+#     source   Linux: the one commit of labelpilot-station-src every job uses; version and notes
+#              ready, the version higher than the latest release
+#     test     Windows: contract tests, Rust tests of the Tauri and the Slint build and the signer
 #     build    Windows: installer, Slint program, maintenance helper and .lpupdate package, all
 #              UNSIGNED (no key in this job); the installer must carry the package's programs;
 #              program-hashes.json, the SHA-256 of both programs
-#     release  waits for approval; Windows: signs installer and package with the updater key,
-#              checks both against the key built into the station, writes the manifests,
+#     release  waits for approval; Windows: signs installer and package with the updater key
+#              (native/release-signer), checks both as a station does, writes the manifests,
 #              installs the package over the previous release with that release's own helper
-#              (update trial), publishes release v<version>
+#              (update trial), publishes release v<version>: a draft until all eight files are in
 #
 # The source is private (labelpilot-station-src, and labelpilot-protocol that cargo fetches with
-# git) and read with RELEASE_PAT. The updater key (TAURI_SIGNING_PRIVATE_KEY) is a secret of the
-# "release" environment only, so no job sees it before the approval, and in that job only the
-# signing step sees it: no build code runs next to it.
+# git) and read with RELEASE_PAT; git holds the token only while cargo fetches crates, never while
+# npm or a build runs. The updater key (TAURI_SIGNING_PRIVATE_KEY) is a secret of the "release"
+# environment only, so no job sees it before the approval, and in that job only the signing step
+# sees it, given to a small signer built from the tested commit in the step before.
 # Steps and one-time setup: labelpilot-station-src docs/RELEASING.md.
 name: Release LabelPilot Station
 
@@ -46,10 +49,13 @@ env:
   VERSION: ${{ inputs.version }}
 
 jobs:
-  test:
-    name: Tests
-    runs-on: windows-2022
-    timeout-minutes: 120
+  # Tests, build and signing all use the commit resolved here, even if the branch moves meanwhile.
+  source:
+    name: Source and version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      station_sha: ${{ steps.source.outputs.station_sha }}
     steps:
       - name: Version format and secret
         shell: pwsh
@@ -67,6 +73,37 @@ jobs:
           token: ${{ secrets.RELEASE_PAT }}
           path: src
           persist-credentials: false
+      - name: Version, release notes, previous release
+        id: source
+        shell: pwsh
+        working-directory: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/release/check-release-source.ps1 -Version $env:VERSION
+          gh release view "v$env:VERSION" --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) { throw "release v$env:VERSION exists here (a draft left by a failed run counts: delete it)" }
+          $latest = gh release view --repo $env:GITHUB_REPOSITORY --json tagName --jq .tagName
+          if ($LASTEXITCODE -ne 0 -or -not $latest) { throw 'cannot read the latest release of this repository' }
+          $previous = $latest.Trim().TrimStart('v')
+          if ([version]$env:VERSION -le [version]$previous) { throw "v$previous is out already: the new version must be higher" }
+          $sha = (git rev-parse HEAD).Trim()
+          "station_sha=$sha" >> $env:GITHUB_OUTPUT
+          "Station $env:VERSION from labelpilot-station-src $sha; stations now on v$previous" >> $env:GITHUB_STEP_SUMMARY
+
+  test:
+    name: Tests
+    needs: source
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: HFedorovskyi/labelpilot-station-src
+          ref: ${{ needs.source.outputs.station_sha }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: src
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -75,12 +112,25 @@ jobs:
         working-directory: src
         run: npm ci --no-audit --no-fund
       # labelpilot-protocol (src-tauri/Cargo.toml) is a private repository; cargo fetches it with
-      # the git command line (src-tauri/.cargo/config.toml).
-      - name: Git credentials for cargo
+      # the git command line. git knows the token in this step only: nothing of npm or of a build
+      # script runs while it does.
+      - name: Fetch crates
         shell: pwsh
+        working-directory: src
         env:
           RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
-        run: git config --global url."https://x-access-token:$env:RELEASE_PAT@github.com/HFedorovskyi/labelpilot-protocol".insteadOf "https://github.com/HFedorovskyi/labelpilot-protocol"
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          $section = "url.https://x-access-token:$env:RELEASE_PAT@github.com/HFedorovskyi/labelpilot-protocol"
+          git config --global "$section.insteadOf" "https://github.com/HFedorovskyi/labelpilot-protocol"
+          try {
+            cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw 'cargo fetch failed' }
+            cargo fetch --locked --manifest-path native/release-signer/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw 'cargo fetch failed' }
+          } finally {
+            git config --global --remove-section $section
+          }
       - name: Contract tests
         working-directory: src
         run: npm run test:migration
@@ -90,36 +140,23 @@ jobs:
       - name: Rust tests (Slint)
         working-directory: src
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features --features slint-ui
+      - name: Rust tests (release signer)
+        working-directory: src
+        run: cargo test --locked --manifest-path native/release-signer/Cargo.toml
 
   build:
     name: Build (unsigned)
+    needs: source
     runs-on: windows-2022
     timeout-minutes: 120
-    outputs:
-      station_sha: ${{ steps.source.outputs.station_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           repository: HFedorovskyi/labelpilot-station-src
-          ref: ${{ inputs.station_ref }}
+          ref: ${{ needs.source.outputs.station_sha }}
           token: ${{ secrets.RELEASE_PAT }}
           path: src
           persist-credentials: false
-      - name: Version, release notes, previous release
-        id: source
-        shell: pwsh
-        working-directory: src
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          ./scripts/release/check-release-source.ps1 -Version $env:VERSION
-          $latest = gh release view --repo $env:GITHUB_REPOSITORY --json tagName --jq .tagName
-          if ($LASTEXITCODE -ne 0 -or -not $latest) { throw 'cannot read the latest release of this repository' }
-          $previous = $latest.Trim().TrimStart('v')
-          if ([version]$env:VERSION -le [version]$previous) { throw "v$previous is out already: the new version must be higher" }
-          $sha = (git rev-parse HEAD).Trim()
-          "station_sha=$sha" >> $env:GITHUB_OUTPUT
-          "Station $env:VERSION from labelpilot-station-src $sha; stations now on v$previous" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -127,26 +164,36 @@ jobs:
       - name: Install dependencies
         working-directory: src
         run: npm ci --no-audit --no-fund
-      - name: Git credentials for cargo
+      - name: Fetch crates
         shell: pwsh
+        working-directory: src
         env:
           RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
-        run: git config --global url."https://x-access-token:$env:RELEASE_PAT@github.com/HFedorovskyi/labelpilot-protocol".insteadOf "https://github.com/HFedorovskyi/labelpilot-protocol"
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: |
+          $section = "url.https://x-access-token:$env:RELEASE_PAT@github.com/HFedorovskyi/labelpilot-protocol"
+          git config --global "$section.insteadOf" "https://github.com/HFedorovskyi/labelpilot-protocol"
+          try {
+            cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+            if ($LASTEXITCODE -ne 0) { throw 'cargo fetch failed' }
+          } finally {
+            git config --global --remove-section $section
+          }
       # Without updater artifacts (tauri.local-release.conf.json): signing is the release job's.
-      # The examples are built in the same step, with the same flags, so cargo reuses the build.
+      # The example is built in the same step, with the same flags, so cargo reuses the build.
       - name: Build installer, programs and tools
         shell: pwsh
         working-directory: src
         run: |
           ./scripts/build-dual-runtime.ps1 -Bundle nsis -Config src-tauri/tauri.local-release.conf.json
-          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --example build_native_update_package --example verify_update_signature
-          if ($LASTEXITCODE -ne 0) { throw 'building the package tools failed' }
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml --example build_native_update_package
+          if ($LASTEXITCODE -ne 0) { throw 'building the package tool failed' }
       - name: Update package and stage
         shell: pwsh
         working-directory: src
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'stage'
-          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'tools') | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
           $release = 'src-tauri/target/release'
           $installerName = "LabelPilot_$($env:VERSION)_x64-setup.exe"
           $installer = Join-Path "$release/bundle/nsis" $installerName
@@ -160,7 +207,6 @@ jobs:
           ./scripts/release/check-installer-binaries.ps1 -Installer $installer `
             -Slint "$release/labelpilot-slint.exe" -Maintenance "$release/labelpilot-maintenance.exe"
           Copy-Item -LiteralPath $installer -Destination $stage
-          Copy-Item -LiteralPath "$release/examples/verify_update_signature.exe" -Destination (Join-Path $stage 'tools')
           # The vendor's sales service reads this file from the release (licence-alerts, hourly)
           # and compares it with the program hash each station reports through its server: a
           # station running a program that no release of its version contains raises an alert.
@@ -182,19 +228,19 @@ jobs:
 
   release:
     name: Sign and publish
-    needs: [test, build]
+    needs: [source, test, build]
     runs-on: windows-2022
     timeout-minutes: 60
     environment: release
     permissions:
       contents: write
     steps:
-      # Exactly the source commit the stage was built from: its scripts, its update key and the
-      # version of the signer it locks. Nothing is built here.
+      # Exactly the source commit that was tested and built: its scripts, its update key and its
+      # signer. Nothing of the station is built here.
       - uses: actions/checkout@v4
         with:
           repository: HFedorovskyi/labelpilot-station-src
-          ref: ${{ needs.build.outputs.station_sha }}
+          ref: ${{ needs.source.outputs.station_sha }}
           token: ${{ secrets.RELEASE_PAT }}
           path: src
           persist-credentials: false
@@ -202,51 +248,38 @@ jobs:
         with:
           name: stage
           path: ${{ runner.temp }}/stage
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      # The Tauri signer at the version package-lock.json locks, installed before the key is at
-      # hand and without install scripts.
-      - name: Install the signer
-        shell: pwsh
-        run: |
-          $lock = Get-Content -LiteralPath src/package-lock.json -Raw | ConvertFrom-Json -AsHashtable
-          $cli = $lock.packages['node_modules/@tauri-apps/cli'].version
-          if (-not $cli) { throw 'package-lock.json locks no @tauri-apps/cli' }
-          npm install --prefix (Join-Path $env:RUNNER_TEMP 'signer') --no-save --no-audit --no-fund --ignore-scripts "@tauri-apps/cli@$cli"
-          if ($LASTEXITCODE -ne 0) { throw "installing @tauri-apps/cli $cli failed" }
-          & (Join-Path $env:RUNNER_TEMP 'signer/node_modules/.bin/tauri.cmd') --version
+      - uses: dtolnay/rust-toolchain@stable
+      # native/release-signer: minisign to sign, minisign-verify (the station's own verifier) to
+      # check, nothing else. Built before the key is at hand: no build script runs next to it.
+      - name: Build the signer
+        working-directory: src
+        run: cargo build --release --locked --manifest-path native/release-signer/Cargo.toml
+      # The signer refuses a key whose public half is not the one in tauri.conf.json.
       - name: Sign installer and update package
         shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
             throw 'the release environment has no TAURI_SIGNING_PRIVATE_KEY (content of labelpilot-updater.key)'
           }
-          $env:TAURI_SIGNING_PRIVATE_KEY = $env:TAURI_SIGNING_PRIVATE_KEY.Trim()
-          $tauri = Join-Path $env:RUNNER_TEMP 'signer/node_modules/.bin/tauri.cmd'
-          foreach ($name in @("LabelPilot_$($env:VERSION)_x64-setup.exe", "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate")) {
-            $file = Join-Path $env:RUNNER_TEMP "stage/$name"
-            & $tauri signer sign "--password=$env:SIGNING_KEY_PASSWORD" $file
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$file.sig")) { throw "signing $name failed" }
-          }
-      - name: Check the signatures against the key built into the station
+          $key = ([string](Get-Content -LiteralPath src/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).plugins.updater.pubkey).Trim()
+          $files = @("LabelPilot_$($env:VERSION)_x64-setup.exe", "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate") |
+            ForEach-Object { Join-Path $env:RUNNER_TEMP "stage/$_" }
+          & src/native/release-signer/target/release/labelpilot-release-signer.exe sign --public-key $key @files
+          if ($LASTEXITCODE -ne 0) { throw 'signing failed' }
+      - name: Check the signatures as a station does
         shell: pwsh
         run: |
           $key = ([string](Get-Content -LiteralPath src/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).plugins.updater.pubkey).Trim()
           if ((Get-Content -LiteralPath src/src-tauri/src/native_update.rs -Raw) -notmatch [regex]::Escape("UPDATE_PUBLIC_KEY: &str = `"$key`"")) {
             throw 'tauri.conf.json and native_update.rs name different update keys'
           }
-          $public = Join-Path $env:RUNNER_TEMP 'updater.pub'
-          [IO.File]::WriteAllText($public, $key)
-          $verify = Join-Path $env:RUNNER_TEMP 'stage/tools/verify_update_signature.exe'
-          foreach ($name in @("LabelPilot_$($env:VERSION)_x64-setup.exe", "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate")) {
-            $file = Join-Path $env:RUNNER_TEMP "stage/$name"
-            & $verify $file $public "$file.sig"
-            if ($LASTEXITCODE -ne 0) { throw "$name is not signed with the station's update key: is TAURI_SIGNING_PRIVATE_KEY the right key?" }
-          }
+          $files = @("LabelPilot_$($env:VERSION)_x64-setup.exe", "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate") |
+            ForEach-Object { Join-Path $env:RUNNER_TEMP "stage/$_" }
+          & src/native/release-signer/target/release/labelpilot-release-signer.exe verify --public-key $key @files
+          if ($LASTEXITCODE -ne 0) { throw 'a signature fails the check with the key built into the station' }
       - name: Manifests and checksums
         shell: pwsh
         run: |
@@ -265,7 +298,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'cannot download the previous release package' }
           $package = @(Get-ChildItem -LiteralPath $previous -Filter '*.lpupdate' -File)
           if ($package.Count -ne 1) { throw "expected one .lpupdate in the previous release, found $($package.Count)" }
-          & (Join-Path $env:RUNNER_TEMP 'stage/tools/verify_update_signature.exe') $package[0].FullName (Join-Path $env:RUNNER_TEMP 'updater.pub') "$($package[0].FullName).sig"
+          $key = ([string](Get-Content -LiteralPath src/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).plugins.updater.pubkey).Trim()
+          & src/native/release-signer/target/release/labelpilot-release-signer.exe verify --public-key $key $package[0].FullName
           if ($LASTEXITCODE -ne 0) { throw 'the previous release package fails its signature' }
           ./src/scripts/release/test-update-from-release.ps1 -PreviousPackage $package[0].FullName `
             -Directory (Join-Path $env:RUNNER_TEMP 'publish') -Version $env:VERSION
@@ -290,7 +324,27 @@ jobs:
             "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate", "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate.sig",
             'latest.json', 'native-latest.json', 'SHA256SUMS.txt', 'program-hashes.json'
           ) | ForEach-Object { Join-Path $publish $_ }
-          gh release create $tag --repo $env:GITHUB_REPOSITORY --target main --title "LabelPilot $env:VERSION" `
+          # A draft first: stations see the release only once all eight files are in it.
+          gh release create $tag --repo $env:GITHUB_REPOSITORY --draft --target main --title "LabelPilot $env:VERSION" `
             --notes-file "src/release-notes/$env:VERSION.md" @files
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          $assets = @(gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets --jq '.assets[].name')
+          if ($LASTEXITCODE -ne 0 -or $assets.Count -ne $files.Count) { throw "the draft $tag holds $($assets.Count) of $($files.Count) files" }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { throw "publishing the draft $tag failed" }
           "Published https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag" >> $env:GITHUB_STEP_SUMMARY
+      - name: Stations see v${{ inputs.version }}
+        if: inputs.publish
+        shell: pwsh
+        run: |
+          foreach ($manifest in @('latest.json', 'native-latest.json')) {
+            $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/$manifest"
+            $got = ''
+            foreach ($attempt in 1..10) {
+              try { $got = (Invoke-RestMethod -Uri $url).version } catch { $got = '' }
+              if ($got -eq $env:VERSION) { break }
+              Start-Sleep -Seconds 6
+            }
+            if ($got -ne $env:VERSION) { throw "releases/latest/download/$manifest gives version '$got', not $env:VERSION" }
+            Write-Host "$manifest -> $got"
+          }
