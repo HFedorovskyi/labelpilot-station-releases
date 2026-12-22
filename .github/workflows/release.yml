@@ -13,7 +13,7 @@
 #     release  waits for approval; Windows: signs installer and package with the updater key
 #              (native/release-signer), checks both as a station does, writes the manifests,
 #              installs the package over the previous release with that release's own helper
-#              (update trial), publishes release v<version>: a draft until all eight files are in
+#              (update trial), publishes release v<version>: a draft until all files are in
 #
 # The source is private (labelpilot-station-src, and labelpilot-protocol that cargo fetches with
 # git) and read with RELEASE_PAT; git holds the token only while cargo fetches crates, never while
@@ -324,7 +324,10 @@ jobs:
             "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate", "LabelPilot_$($env:VERSION)_windows_x86_64.lpupdate.sig",
             'latest.json', 'native-latest.json', 'SHA256SUMS.txt', 'program-hashes.json'
           ) | ForEach-Object { Join-Path $publish $_ }
-          # A draft first: stations see the release only once all eight files are in it.
+          # One archive to copy to a flash drive for stations without the internet (since 2.18.0).
+          $files += @(Get-ChildItem -LiteralPath $publish -Filter "LabelPilot_$($env:VERSION)_usb.zip" -File |
+            ForEach-Object { $_.FullName })
+          # A draft first: stations see the release only once all files are in it.
           gh release create $tag --repo $env:GITHUB_REPOSITORY --draft --target main --title "LabelPilot $env:VERSION" `
             --notes-file "src/release-notes/$env:VERSION.md" @files
           if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
